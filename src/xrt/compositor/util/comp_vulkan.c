@@ -15,9 +15,11 @@
 
 #include "os/os_time.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/u_handles.h"
+#include "util/u_debug.h"
 #include "util/u_trace_marker.h"
 
 #include "util/comp_vulkan.h"
@@ -364,7 +366,15 @@ create_device(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args)
 	}
 	gpu_index = vk->physical_device_index;
 	const bool handoff = vk_args->steamvr_color_handoff && comp_vulkan_is_radv(vk);
-	const bool only_compute_queue = vk_args->only_compute_queue && !handoff;
+	// The handoff needs the graphics queue, the rest does not and waits behind the application there: see
+	// comp_color_handoff.h. That is a second submit a frame, and every one waits in the kernel for the
+	// application's own submits, for the images shared with it. RADV_PERFTEST=localbos, given to Steam and so to
+	// the application and to us, ends that wait; without it the second submit costs what the other queue saves.
+	const char *perftest = getenv("RADV_PERFTEST");
+	const bool cheap_submits = perftest != NULL && strstr(perftest, "localbos") != NULL;
+	const bool all_on_graphics =
+	    handoff && !debug_get_bool_option("RIFTLINUX_STEAMVR_HANDOFF_SEPARATE", cheap_submits);
+	const bool only_compute_queue = vk_args->only_compute_queue && !all_on_graphics;
 
 	struct vk_device_features device_features = {
 	    .shader_image_gather_extended = true,

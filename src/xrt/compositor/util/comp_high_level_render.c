@@ -258,10 +258,28 @@ chl_steamvr_color_handoff(struct vk_bundle *vk,
 		}
 		for (uint32_t eye = 0; eye < 2; eye++) {
 			struct comp_swapchain *sc = comp_swapchain(layers[l].sc_array[eye]);
-			if (sc == NULL || !sc->steamvr_color_handoff) {
+			if (sc == NULL) {
 				continue;
 			}
 			uint32_t index = layers[l].data.proj.v[eye].sub.image_index;
+			if (!sc->steamvr_color_handoff) {
+				// Made readable on the graphics queue already (comp_color_handoff.h): the other half of
+				// that barrier, once, and nothing to restore after it.
+				if (before_sampling && comp_swapchain_take_color_acquire(sc, index)) {
+					barriers[count++] = (VkImageMemoryBarrier){
+					    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+					    .srcAccessMask = 0,
+					    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+					    .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+					    .srcQueueFamilyIndex = sc->color_acquire.from_family,
+					    .dstQueueFamilyIndex = sc->color_acquire.to_family,
+					    .image = sc->vkic.images[index].handle,
+					    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+					};
+				}
+				continue;
+			}
 			assert(index < sc->vkic.image_count);
 			VkImage image = sc->vkic.images[index].handle;
 			bool seen = false;

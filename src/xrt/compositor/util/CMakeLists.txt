@@ -10,6 +10,8 @@ add_library(
 	comp_util STATIC
 	comp_base.h
 	comp_base.c
+	comp_color_handoff.c
+	comp_color_handoff.h
 	comp_high_level_render.c
 	comp_high_level_render.h
 	comp_high_level_scratch.c

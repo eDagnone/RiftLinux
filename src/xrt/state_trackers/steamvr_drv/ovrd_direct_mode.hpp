@@ -34,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+struct comp_color_handoff;
+
 class OvrdDirectMode final : public vr::IVRDriverDirectModeComponent
 {
 public:
@@ -83,6 +85,8 @@ private:
 		bool is_float = false;
 	};
 
+	int
+	hand_off_colour_locked(const std::vector<std::array<SubmitLayerPerEye_t, 2>> &layers, int fence);
 	void
 	destroy_set_locked(Set *set);
 	void
@@ -169,6 +173,9 @@ public:
 	 */
 	bool m_fence = true;
 	std::atomic<bool> m_handoff{false};
+	//! The colour handoff on the graphics queue by itself, the compositor on another (under m_lock); null: in the
+	//! compositor's own frame.
+	struct comp_color_handoff *m_color_handoff = nullptr;
 	uint64_t m_missing_fences = 0;
 	//! Present only takes the frame, PostPresent hands it to Monado (display.direct_mode_present_split); false: both
 	//! in Present.

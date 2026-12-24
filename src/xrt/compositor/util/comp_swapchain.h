@@ -100,6 +100,15 @@ struct comp_swapchain
 	//! Set once before publishing the swapchain to the renderer; false for native OpenXR/app images.
 	bool steamvr_color_handoff;
 
+	//! The same images when they are made readable on the graphics queue ahead of the frame (comp_color_handoff.h):
+	//! the queue families they are released from and to, and per image whether the acquire is still to be recorded.
+	struct
+	{
+		uint32_t from_family;
+		uint32_t to_family;
+		xrt_atomic_s32_t pending[XRT_MAX_SWAPCHAIN_IMAGES];
+	} color_acquire;
+
 	struct vk_image_collection vkic;
 	struct comp_swapchain_image images[XRT_MAX_SWAPCHAIN_IMAGES];
 
@@ -117,6 +126,33 @@ struct comp_swapchain
 //! Before publishing a SteamVR compositor-owned swapchain, establish its boundary layout.
 VkResult
 comp_swapchain_enable_steamvr_color_handoff(struct comp_swapchain *sc);
+
+/*!
+ * Before publishing a swapchain whose images are made readable on the graphics queue (@ref comp_color_handoff_submit):
+ * the frames that read them acquire them from there.
+ */
+static inline void
+comp_swapchain_enable_color_acquire(struct comp_swapchain *sc)
+{
+	sc->color_acquire.from_family = sc->vk->graphics_queue->family_index;
+	sc->color_acquire.to_family = sc->vk->main_queue->family_index;
+}
+
+//! An image was released to the compositor's queue family: the next frame that reads it acquires it first.
+static inline void
+comp_swapchain_color_handed_over(struct comp_swapchain *sc, uint32_t index)
+{
+	xrt_atomic_s32_store(&sc->color_acquire.pending[index], 1);
+}
+
+//! Whether an image was handed over since this was last asked: the caller then records its acquire.
+static inline bool
+comp_swapchain_take_color_acquire(struct comp_swapchain *sc, uint32_t index)
+{
+	// The same family (all other swapchains too): nothing changes hands.
+	return sc->color_acquire.from_family != sc->color_acquire.to_family &&
+	       xrt_atomic_s32_cmpxchg(&sc->color_acquire.pending[index], 1, 0) == 1;
+}
 
 /*
  *

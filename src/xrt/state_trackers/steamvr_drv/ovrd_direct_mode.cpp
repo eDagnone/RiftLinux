@@ -36,6 +36,7 @@
 #include "vk/vk_cmd_pool.h"
 #include "util/comp_swapchain.h"
 #include "util/comp_vulkan.h"
+#include "util/comp_color_handoff.h"
 #include <sys/stat.h>
 #endif
 
@@ -552,6 +553,13 @@ OvrdDirectMode::~OvrdDirectMode()
 	while (!m_sets.empty()) {
 		destroy_set_locked(m_sets.back().get());
 	}
+#ifdef XRT_HAVE_VULKAN
+	if (m_color_handoff != nullptr) {
+		comp_color_handoff_fini(m_color_handoff);
+		delete m_color_handoff;
+		m_color_handoff = nullptr;
+	}
+#endif
 	xrt_swapchain_reference(&m_hdr_test_xsc, nullptr);
 }
 
@@ -709,7 +717,30 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
 	auto *sc = comp_swapchain(set->xsc);
 	if (set->is_compositor && debug_get_bool_option("RIFTLINUX_STEAMVR_HANDOFF", false) &&
 	    comp_vulkan_is_radv(sc->vk)) {
-		if (comp_swapchain_enable_steamvr_color_handoff(sc) != VK_SUCCESS) {
+		bool ready = false;
+		const bool separate = comp_color_handoff_is_separate(sc->vk);
+		if (separate) {
+			std::lock_guard<std::mutex> lock(m_lock);
+			if (m_color_handoff == nullptr) {
+				auto *cch = new comp_color_handoff();
+				if (comp_color_handoff_init(cch, sc->vk) == VK_SUCCESS) {
+					m_color_handoff = cch;
+				} else {
+					delete cch;
+				}
+			}
+			std::vector<VkImage> images;
+			for (uint32_t i = 0; i < sc->vkic.image_count; i++) {
+				images.push_back(sc->vkic.images[i].handle);
+			}
+			ready = m_color_handoff != nullptr &&
+			        comp_color_handoff_prepare(m_color_handoff, &sc->cscs->pool, images.data(),
+			                                   (uint32_t)images.size()) == VK_SUCCESS;
+			comp_swapchain_enable_color_acquire(sc);
+		} else {
+			ready = comp_swapchain_enable_steamvr_color_handoff(sc) == VK_SUCCESS;
+		}
+		if (!ready) {
 			ovrd_log("Direct mode: cannot initialize colour handoff\n");
 			std::lock_guard<std::mutex> lock(m_lock);
 			destroy_set_locked(set.get());
@@ -718,7 +749,8 @@ OvrdDirectMode::CreateSwapTextureSet(uint32_t unPid,
 		// Require producer fences only for the RADV metadata transitions. Other drivers
 		// retain existing optional-fence/timing-guard path unless verified in future.
 		m_handoff = true;
-		ovrd_log("Direct mode: set %d uses batched colour attachment handoff\n", set->number);
+		ovrd_log("Direct mode: set %d uses batched colour attachment handoff, %s\n", set->number,
+		         separate ? "on the graphics queue, the compositor on its own" : "in the compositor's frame");
 	}
 #endif
 
@@ -750,9 +782,56 @@ OvrdDirectMode::acquire_locked(Set *set)
 	set->acquired = (int32_t)index;
 }
 
+/*!
+ * The images of SteamVR's compositor in this frame made readable (comp_color_handoff.h), after @p fence, which is taken
+ * over. Returns the fence to wait for before reading them, -1 if they cannot be read.
+ */
+int
+OvrdDirectMode::hand_off_colour_locked(const std::vector<std::array<SubmitLayerPerEye_t, 2>> &layers, int fence)
+{
+#ifdef XRT_HAVE_VULKAN
+	std::vector<VkImage> images;
+	std::vector<std::pair<struct comp_swapchain *, uint32_t>> from;
+	for (const auto &layer : layers) {
+		for (const SubmitLayerPerEye_t &eye : layer) {
+			auto it = m_handles.find(eye.hTexture);
+			if (it == m_handles.end() || !it->second.first->is_compositor) {
+				continue;
+			}
+			struct comp_swapchain *sc = comp_swapchain(it->second.first->xsc);
+			VkImage image = sc->vkic.images[it->second.second].handle;
+			// The compositor takes no more layers than this has room for.
+			if (images.size() < (size_t)COMP_COLOR_HANDOFF_MAX_IMAGES &&
+			    std::find(images.begin(), images.end(), image) == images.end()) {
+				images.push_back(image);
+				from.emplace_back(sc, it->second.second);
+			}
+		}
+	}
+	if (images.empty()) {
+		return fence;
+	}
+	const int readable = comp_color_handoff_submit(m_color_handoff, images.data(), (uint32_t)images.size(), fence);
+	if (readable >= 0) {
+		for (const auto &image : from) {
+			comp_swapchain_color_handed_over(image.first, image.second);
+		}
+	}
+	return readable;
+#else
+	return fence;
+#endif
+}
+
 void
 OvrdDirectMode::destroy_set_locked(Set *set)
 {
+#ifdef XRT_HAVE_VULKAN
+	if (m_color_handoff != nullptr && set->is_compositor) {
+		// The images themselves wait for all of the graphics card's work before they go (comp_swapchain.c).
+		(void)comp_color_handoff_wait_idle(m_color_handoff);
+	}
+#endif
 	for (int i = 0; i < 3; i++) {
 		if (set->handles[i] != 0) {
 			m_handles.erase(set->handles[i]);
@@ -925,6 +1004,9 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
 			if (!all && fence >= 0) {
 				close(fence);
 				fence = -1;
+			}
+			if (fence >= 0 && m_color_handoff != nullptr) {
+				fence = hand_off_colour_locked(layers, fence);
 			}
 			if (m_fences_work < 0 && !fds.empty()) {
 				m_fences_work = all ? 1 : 0;

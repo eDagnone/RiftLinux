@@ -169,6 +169,13 @@ slowly, and every frame they show has to be copied to the graphics card, which t
 `flatpak install --user flathub org.freedesktop.Platform.GL.nvidia-620-85-02 org.freedesktop.Platform.GL32.nvidia-620-85-02`
 (the numbers are your driver's version; without `--user` for apps in the system installation). Then restart the apps.
 
+**The picture stutters in a demanding SteamVR game with an AMD graphics card.**
+With Mesa's RADV driver, a game that keeps the graphics card busy can hold up the headset's own picture. Close Steam and
+start it with `RADV_PERFTEST=localbos steam`: Mesa's own switch, off by default there. The games and SteamVR both get it
+from Steam, and RiftLinux then also moves its work out of the game's way (a game's launch options alone don't reach
+SteamVR). To see whether frames are missed, look for `Display timing` in `~/.local/share/Steam/logs/vrstartup-linux.txt`:
+900 frames shown in 10 seconds is all of them.
+
 **The IPD notice keeps showing, or the IPD changes, without anyone touching the slider.**
 An older slider jitters or drifts. RiftLinux learns your slider's own jitter and follows only a real move of it; a slow
 drift is taken over quietly. If it still changes, set your IPD by hand in the Rift tab's IPD row or with
