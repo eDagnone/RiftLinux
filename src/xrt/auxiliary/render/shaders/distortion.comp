@@ -330,18 +330,72 @@ vec3 mura_correct(vec3 d, uint eye, uvec2 at, ivec2 extent, ivec2 pixel)
 	return o;
 }
 
-// Lanczos-2 kernel (radius 2), for the supersample filter.
-float lanczos2(float t)
+/*
+ * The supersample filter's Lanczos-2 weights (radius 2), for n = 4 to 8 taps across the kernel (at (i + 0.5) / n * 4 - 2,
+ * i from 0), normalised to sum to one. They depend on n only and are symmetric, so half of them per n, from the
+ * outermost tap inwards (an odd n's last is its middle tap), as constants the compiler works out. No local array
+ * indexed by a loop: AMD's compiler (RADV's ACO) has no indexable registers and turns each such read into a chain of
+ * branches, per tap, which made this pass take 7.8 ms of an RX 580's 11.1 ms refresh and halved the frame rate.
+ */
+#define RL_PI 3.14159265
+#define RL_L2(t) (2.0 * sin(RL_PI * (t)) * sin(RL_PI * (t) * 0.5) / (RL_PI * (t) * RL_PI * (t)))
+const vec4 RL_W4 = vec4(RL_L2(1.5), RL_L2(0.5), 0.0, 0.0) / (2.0 * (RL_L2(1.5) + RL_L2(0.5)));
+const vec4 RL_W5 = vec4(RL_L2(1.6), RL_L2(0.8), 1.0, 0.0) / (2.0 * (RL_L2(1.6) + RL_L2(0.8)) + 1.0);
+const vec4 RL_W6 = vec4(RL_L2(5.0 / 3.0), RL_L2(1.0), RL_L2(1.0 / 3.0), 0.0) /
+                   (2.0 * (RL_L2(5.0 / 3.0) + RL_L2(1.0) + RL_L2(1.0 / 3.0)));
+const vec4 RL_W7 = vec4(RL_L2(12.0 / 7.0), RL_L2(8.0 / 7.0), RL_L2(4.0 / 7.0), 1.0) /
+                   (2.0 * (RL_L2(12.0 / 7.0) + RL_L2(8.0 / 7.0) + RL_L2(4.0 / 7.0)) + 1.0);
+const vec4 RL_W8 = vec4(RL_L2(1.75), RL_L2(1.25), RL_L2(0.75), RL_L2(0.25)) /
+                   (2.0 * (RL_L2(1.75) + RL_L2(1.25) + RL_L2(0.75) + RL_L2(0.25)));
+
+vec4 lanczos_weights(int n)
 {
-	t = abs(t);
-	if (t < 1e-4) {
-		return 1.0;
+	return n <= 4 ? RL_W4 : n == 5 ? RL_W5 : n == 6 ? RL_W6 : n == 7 ? RL_W7 : RL_W8;
+}
+
+// One source texel of the filter, at image coordinates t kept inside lo..hi. hdr is a constant at every call.
+vec3 filter_tap(uint iz, vec2 t, vec2 lo, vec2 hi, const bool hdr)
+{
+	vec3 s = texture(source[iz], clamp(t, lo, hi)).rgb;
+	return hdr ? decode_hdr(s, ubo.hdr_source) : s;
+}
+
+/*
+ * The filter around image coordinates uv: nx taps along the footprint dx, ny along dy (4 to 8 each), kept inside the
+ * area lo..hi. The taps of a row are taken in pairs either side of its middle, which share their weight.
+ */
+vec3 filter_source(uint iz, vec2 uv, vec2 dx, vec2 dy, int nx, int ny, vec2 lo, vec2 hi, const bool hdr)
+{
+	vec4 wx = lanczos_weights(nx);
+	vec4 wy = lanczos_weights(ny);
+	// From the middle to tap m of a pair: 2 - (m + 0.5) * 4 / n footprints.
+	vec2 step_x = dx * (4.0 / float(nx));
+	vec2 step_y = dy * (4.0 / float(ny));
+	vec2 x0 = 2.0 * dx - 0.5 * step_x;
+	vec2 x1 = x0 - step_x;
+	vec2 x2 = x1 - step_x;
+	vec2 x3 = x2 - step_x;
+	vec2 row = uv - 2.0 * dy + 0.5 * step_y;
+
+	vec3 c = vec3(0.0);
+	for (int j = 0; j < ny; j++) {
+		vec3 r = wx.x * (filter_tap(iz, row - x0, lo, hi, hdr) + filter_tap(iz, row + x0, lo, hi, hdr)) +
+		         wx.y * (filter_tap(iz, row - x1, lo, hi, hdr) + filter_tap(iz, row + x1, lo, hi, hdr));
+		if (nx > 5) {
+			r += wx.z * (filter_tap(iz, row - x2, lo, hi, hdr) + filter_tap(iz, row + x2, lo, hi, hdr));
+			if (nx > 7) {
+				r += wx.w * (filter_tap(iz, row - x3, lo, hi, hdr) + filter_tap(iz, row + x3, lo, hi, hdr));
+			}
+		}
+		if (nx == 5 || nx == 7) {
+			r += (nx == 5 ? wx.z : wx.w) * filter_tap(iz, row, lo, hi, hdr);
+		}
+		int m = min(j, ny - 1 - j);
+		c += (m == 0 ? wy.x : m == 1 ? wy.y : m == 2 ? wy.z : wy.w) * r;
+		row += step_y;
 	}
-	if (t >= 2.0) {
-		return 0.0;
-	}
-	float a = 3.14159265 * t;
-	return 2.0 * sin(a) * sin(a * 0.5) / (a * a);
+	// Lanczos rings a little at hard edges: no light below zero.
+	return max(c, vec3(0.0));
 }
 
 // One panel pixel (main below adds the workgroup's HDR bins around it).
@@ -415,41 +469,19 @@ void rl_distortion_pixel()
 		inset = 0.5 / max(texels, vec2(1.0));
 	}
 
-	// The filter's weights, once a pixel, normalised per axis so their product sums to one. Green (72 % of the
-	// light, where shimmer is seen) gets the full tap count; red and blue at most 4 x 4 (measured: still far less
-	// shimmer than one sample), which halves the reads.
-	float wx[8];
-	float wy[8];
-	float wx4[4];
-	float wy4[4];
+	/*
+	 * Green (72 % of the light, where shimmer is seen) gets the full tap count; red and blue at most 4 x 4 (measured:
+	 * still far less shimmer than one sample), which halves the reads. In the image's own coordinates from here, kept
+	 * inside the area the application drew.
+	 */
 	int nx4 = min(nx, 4);
 	int ny4 = min(ny, 4);
-	if (ubo.lens.x > 0.5) {
-		float sx = 0.0;
-		float sy = 0.0;
-		for (int i = 0; i < 8; i++) {
-			wx[i] = i < nx ? lanczos2(((float(i) + 0.5) / float(nx)) * 4.0 - 2.0) : 0.0;
-			wy[i] = i < ny ? lanczos2(((float(i) + 0.5) / float(ny)) * 4.0 - 2.0) : 0.0;
-			sx += wx[i];
-			sy += wy[i];
-		}
-		for (int i = 0; i < 8; i++) {
-			wx[i] /= sx;
-			wy[i] /= sy;
-		}
-		sx = 0.0;
-		sy = 0.0;
-		for (int i = 0; i < 4; i++) {
-			wx4[i] = i < nx4 ? lanczos2(((float(i) + 0.5) / float(nx4)) * 4.0 - 2.0) : 0.0;
-			wy4[i] = i < ny4 ? lanczos2(((float(i) + 0.5) / float(ny4)) * 4.0 - 2.0) : 0.0;
-			sx += wx4[i];
-			sy += wy4[i];
-		}
-		for (int i = 0; i < 4; i++) {
-			wx4[i] /= sx;
-			wy4[i] /= sy;
-		}
-	}
+	vec2 image_dx = foot_x * ubo.post_transform[iz].zw;
+	vec2 image_dy = foot_y * ubo.post_transform[iz].zw;
+	vec2 corner0 = transform_uv_subimage(inset, iz);
+	vec2 corner1 = transform_uv_subimage(vec2(1.0) - inset, iz);
+	vec2 lo = min(corner0, corner1);
+	vec2 hi = max(corner0, corner1);
 
 	for (int k = 0; k < 3; k++) {
 		vec2 view_uv = k_do_timewarp ? transform_uv_timewarp(uvs[k], iz) : uvs[k];
@@ -463,21 +495,14 @@ void rl_distortion_pixel()
 		} else if (inside) {
 			// Kept inside the area the application drew (past it SteamVR's images hold old frames). In full colour:
 			// Auto-HDR's colour stage below works on the sample's colour.
-			bool full = k == 1;
-			int mx = full ? nx : nx4;
-			int my = full ? ny : ny4;
-			for (int j = 0; j < my; j++) {
-				vec2 row = view_uv + (((float(j) + 0.5) / float(my)) * 4.0 - 2.0) * foot_y;
-				vec3 r = vec3(0.0);
-				for (int i = 0; i < mx; i++) {
-					vec2 t = clamp(row + (((float(i) + 0.5) / float(mx)) * 4.0 - 2.0) * foot_x, inset, vec2(1.0) - inset);
-					vec3 s = texture(source[iz], transform_uv_subimage(t, iz)).rgb;
-					r += (full ? wx[i] : wx4[i]) * (hdr ? decode_hdr(s, ubo.hdr_source) : s);
-				}
-				c += (full ? wy[j] : wy4[j]) * r;
+			vec2 uv = transform_uv_subimage(view_uv, iz);
+			int mx = k == 1 ? nx : nx4;
+			int my = k == 1 ? ny : ny4;
+			if (hdr) {
+				c = filter_source(iz, uv, image_dx, image_dy, mx, my, lo, hi, true);
+			} else {
+				c = filter_source(iz, uv, image_dx, image_dy, mx, my, lo, hi, false);
 			}
-			// Lanczos rings a little at hard edges: no light below zero.
-			c = max(c, vec3(0.0));
 		}
 		if (hdr) {
 			int slot = int(ubo.hdr_range.w) - 1;

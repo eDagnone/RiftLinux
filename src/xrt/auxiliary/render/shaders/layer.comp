@@ -344,18 +344,13 @@ vec2 transform_uv_subimage(vec2 uv, uint layer)
 // One target pixel in view coordinates (RiftLinux, the supersample filter's footprints); set in main().
 vec2 rl_step = vec2(0.0);
 
-// Lanczos-2 kernel (radius 2), for the supersample filter.
+// Lanczos-2 kernel (radius 2), for the supersample filter: 2 sin(a) sin(a / 2) / a^2 with a = PI t, written with one
+// cosine of h = a / 2 (it is worked out per tap). Not for t = 0, where it is 1.
 float lanczos2(float t)
 {
-	t = abs(t);
-	if (t < 1e-4) {
-		return 1.0;
-	}
-	if (t >= 2.0) {
-		return 0.0;
-	}
-	float a = PI * t;
-	return 2.0 * sin(a) * sin(a * 0.5) / (a * a);
+	float h = (0.5 * PI) * t;
+	float c = cos(h);
+	return c * (1.0 - c * c) / (h * h);
 }
 
 /*
@@ -385,24 +380,34 @@ vec4 sample_layer(uint index, vec2 uv, vec2 du, vec2 dv, vec4 post_transform, fl
 	int ny = clamp(int(ceil(4.0 * max(ly, 1.0))), 4, most);
 	vec2 lo = min(post_transform.xy, post_transform.xy + post_transform.zw) + 0.5 / texels;
 	vec2 hi = max(post_transform.xy, post_transform.xy + post_transform.zw) - 0.5 / texels;
-	float wx[24];
-	float wy[24];
+	/*
+	 * Each tap's weight is worked out where it is used, once for the two taps either side of a row's middle. No weights
+	 * kept in local arrays: AMD's compiler (RADV's ACO) has no indexable registers, and two arrays of 24 read by the
+	 * loop's counter, once for every kind of layer, made this shader 80 000 instructions with every register in use.
+	 */
 	float sx = 0.0;
 	float sy = 0.0;
-	for (int i = 0; i < 24; i++) {
-		wx[i] = i < nx ? lanczos2(((float(i) + 0.5) / float(nx)) * 4.0 - 2.0) : 0.0;
-		wy[i] = i < ny ? lanczos2(((float(i) + 0.5) / float(ny)) * 4.0 - 2.0) : 0.0;
-		sx += wx[i];
-		sy += wy[i];
-	}
 	vec4 c = vec4(0.0);
 	for (int j = 0; j < ny; j++) {
-		vec2 row = uv + (((float(j) + 0.5) / float(ny)) * 4.0 - 2.0) * dv;
+		float ty = ((float(j) + 0.5) / float(ny)) * 4.0 - 2.0;
+		vec2 row = uv + ty * dv;
 		vec4 r = vec4(0.0);
-		for (int i = 0; i < nx; i++) {
-			r += wx[i] * texture(source[index], clamp(row + (((float(i) + 0.5) / float(nx)) * 4.0 - 2.0) * du, lo, hi));
+		sx = 0.0;
+		for (int i = 0; i < nx / 2; i++) {
+			float tx = ((float(i) + 0.5) / float(nx)) * 4.0 - 2.0;
+			float w = lanczos2(tx);
+			r += w * (texture(source[index], clamp(row + tx * du, lo, hi)) +
+			          texture(source[index], clamp(row - tx * du, lo, hi)));
+			sx += 2.0 * w;
 		}
-		c += wy[j] * r;
+		if ((nx & 1) != 0) {
+			// An odd count's middle tap: the kernel's centre, weight one.
+			r += texture(source[index], clamp(row, lo, hi));
+			sx += 1.0;
+		}
+		float w = 2 * j + 1 == ny ? 1.0 : lanczos2(ty);
+		c += w * r;
+		sy += w;
 	}
 	// Lanczos rings a little at hard edges: nothing below zero.
 	return max(c / (sx * sy), vec4(0.0));
