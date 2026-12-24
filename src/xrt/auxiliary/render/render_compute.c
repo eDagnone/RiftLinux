@@ -17,6 +17,7 @@
 #include "render/render_output_settings.h"
 
 #include "util/u_debug.h"
+#include "util/u_filter_governor.h"
 #include "util/u_logging.h"
 #include "util/u_notice.h"
 #include "os/os_time.h"
@@ -565,9 +566,11 @@ fill_output_processing(struct render_compute_distortion_ubo_data *data,
 	struct render_output_settings s;
 	render_output_settings_get(&s);
 
-	// Supersample filter: Lanczos-2 over each panel pixel's footprint, up to 7 x 7 taps for green, 4 x 4 for red and blue.
-	data->lens[0] = s.supersample_filter ? 1.0f : 0.0f;
-	data->lens[1] = 7.0f;
+	// Supersample filter: Lanczos-2 over each panel pixel's footprint, up to 7 x 7 taps for green, 4 x 4 for red
+	// and blue. Fewer (or no filter) where the graphics card has no time for them, u_filter_governor.h.
+	const float taps = u_filter_governor_taps(r->supersample_level);
+	data->lens[0] = s.supersample_filter && taps > 0.0f ? 1.0f : 0.0f;
+	data->lens[1] = taps;
 	data->lens[2] = 0.0f;
 	data->lens[3] = 0.0f;
 	data->post0[0] = s.dither_bits >= 1.0f ? 1.0f / (exp2f(s.dither_bits) - 1.0f) : 0.0f;

@@ -51,6 +51,7 @@ add_library(
 	u_file.c
 	u_file.cpp
 	u_file.h
+	u_filter_governor.h
 	u_format.c
 	u_format.h
 	u_frame.c

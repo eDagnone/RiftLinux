@@ -406,6 +406,9 @@ struct render_resources
 	//! RiftLinux: this frame's layer pass drew frosted glass (render_backdrop.c) in at least one view.
 	bool frame_backdrop;
 
+	//! RiftLinux: how fine the supersample filter is (u_filter_governor.h), 0 the finest; set between frames.
+	uint32_t supersample_level;
+
 
 	/*
 	 * Static

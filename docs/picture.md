@@ -79,6 +79,9 @@ It needs RiftLinux's compositor: direct mode in SteamVR, and always in RiftLinux
 - Above 100 %, RiftLinux's compositor filters the larger picture down to the panel over each pixel's whole area
   (Lanczos), for games and for windows and panels that apps hand it as layers: text and fine lines stay
   steady instead of shimmering, and the extra detail shows.
+- That filter is most of the compositor's work. On a graphics card with no time left for it next to the game, it takes
+  fewer samples, and in the end none, instead of missing refreshes; it goes back up when there is time again. The log
+  says so each time (`Supersample filter: 5 samples across`).
 - The **fast path** (on) reads the game's image straight in the lens correction: one resampling instead of two, a
   sharper picture. It switches off by itself when overlays such as the dashboard are shown.
 - The panel's near-black levels are lifted so the first shades above black stay visible, black stays black; the

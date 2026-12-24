@@ -706,7 +706,7 @@ lists both. A file that cannot be read is left as it is and the last good one (`
 | `display.direct_mode_guard_ms` | `3.0` | 🧪 Milliseconds after SteamVR presents a frame before Monado's compositor may read it, for images without GPU fences |
 | `display.direct_mode_present_split` | `true` | 🧪 SteamVR's Present returns at once and the frame is handed over after it, as OpenVR intends; `false`: Present hands the frame over itself |
 | `display.render_scale` | `100` | 🧪 Render size asked of games, in % of the CV1's 1:1 size (pixels), before SteamVR's own supersampling; with direct mode on or off; Rift tab slider 50-200 % (from SteamVR's next start) |
-| `display.supersample_filter` | `true` | 🧪⚡ Above 100 % render scale, the picture filtered down to the panel over each pixel's whole footprint (Lanczos, the lens pass and the layer renderer): steady text and fine lines; `false` only to compare |
+| `display.supersample_filter` | `true` | 🧪⚡ Above 100 % render scale, the picture filtered down to the panel over each pixel's whole footprint (Lanczos, the lens pass and the layer renderer): steady text and fine lines; fewer samples, down to none, while the graphics card has no time for all of them; `false` only to compare |
 | `display.motion_smoothing` | `false` | 🧪⚡ Motion smoothing (in-between frames when a game is late; holds the game at 45 or 30); set from the Rift tab |
 | `display.motion_pick` | `true` | 🧪 Motion smoothing picks the best motion per pixel at moving edges (`false`: the motion grid's cells as they are) |
 | `display.motion_flow` | `1` | 🧪 Motion smoothing's motion: `1` NVIDIA's optical flow engine where the GPU has one (RTX 30 and newer), `0` always the compute fallback (block matching) |

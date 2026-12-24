@@ -33,6 +33,7 @@
 #include "util/u_distortion_mesh.h"
 #include "util/u_sink.h"
 #include "util/u_var.h"
+#include "util/u_filter_governor.h"
 #include "util/u_frame_times_widget.h"
 #include "util/u_debug.h"
 
@@ -65,6 +66,9 @@
  * precision until the distortion pass; 0 = the old 8-bit sRGB images.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(float_scratch, "XRT_COMPOSITOR_FLOAT_SCRATCH", true)
+
+//! RiftLinux: the supersample filter takes fewer samples where frames miss their refresh for it; 0: always all.
+DEBUG_GET_ONCE_BOOL_OPTION(supersample_adaptive, "XRT_COMPOSITOR_SUPERSAMPLE_ADAPTIVE", true)
 
 DEBUG_GET_ONCE_LOG_OPTION(comp_frame_lag_level, "XRT_COMP_FRAME_LAG_LOG_AS_LEVEL", U_LOGGING_WARN)
 #define LOG_FRAME_LAG(...) U_LOG_IFL(debug_get_log_option_comp_frame_lag_level(), u_log_get_global_level(), __VA_ARGS__)
@@ -166,6 +170,9 @@ struct comp_renderer
 	int64_t slow_pose_ns, slow_recorded_ns;
 	//! RiftLinux, the slow-frame log: inside the submit, the last frame's fence, the queue's lock, vkQueueSubmit.
 	int64_t slow_fence_ms_x100, slow_lock_ms_x100, slow_call_ms_x100;
+
+	//! RiftLinux: how fine the supersample filter may be.
+	struct u_filter_governor filter_governor;
 
 	/*!
 	 * RiftLinux: the memory screenshots read the views back into (u_screenshot.h), made on the asking thread by
@@ -1609,6 +1616,42 @@ log_slow_frame(struct comp_renderer *r,
 	unlogged = 0;
 }
 
+/*!
+ * RiftLinux: how fine the supersample filter may be from here on, from the frame just shown (u_filter_governor.h).
+ */
+static void
+govern_filter(struct comp_renderer *r, int64_t start_ns, int64_t gpu_start_ns, int64_t gpu_end_ns, bool late)
+{
+	struct comp_compositor *c = r->c;
+	struct render_output_settings s;
+	render_output_settings_get(&s);
+	if (!s.supersample_filter || !debug_get_bool_option_supersample_adaptive()) {
+		U_ZERO(&r->filter_governor);
+		c->nr.supersample_level = 0;
+		return;
+	}
+
+	// Everything but the layer pass is the lens pass, as good as.
+	uint64_t layers_ns = 0;
+	int64_t lens_ns = gpu_end_ns - gpu_start_ns;
+	if (render_resources_get_layer_pass_duration(&c->nr, &layers_ns)) {
+		lens_ns = lens_ns > (int64_t)layers_ns ? lens_ns - (int64_t)layers_ns : 0;
+	}
+	const int64_t frame_ns = gpu_end_ns - start_ns;
+	const uint32_t before = r->filter_governor.level;
+	if (!u_filter_governor_frame(&r->filter_governor, frame_ns, lens_ns, c->frame_interval_ns, late)) {
+		return;
+	}
+	const uint32_t level = r->filter_governor.level;
+	c->nr.supersample_level = level;
+	COMP_INFO(c,
+	          "Supersample filter: %.0f samples across (0: off, 7: all), %s (this frame %.1f ms, lens pass %.1f)",
+	          u_filter_governor_taps(level),
+	          level > before ? "fewer, frames were too long for the refresh and missed it"
+	                         : "more, to go back to what fits",
+	          time_ns_to_ms_f(frame_ns), time_ns_to_ms_f(lens_ns));
+}
+
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r)
 {
@@ -1800,13 +1843,15 @@ comp_renderer_draw(struct comp_renderer *r)
 	chl_frame_state_fini(&frame_state);
 
 	// Check timestamps.
+	uint64_t gpu_start_ns = 0, gpu_end_ns = 0;
+	bool have_gpu_times = false;
 	if (xret == XRT_SUCCESS) {
 		/*
 		 * Get timestamps of GPU work (if available).
 		 */
 
-		uint64_t gpu_start_ns, gpu_end_ns;
 		if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
+			have_gpu_times = true;
 			uint64_t now_ns = os_monotonic_get_ns();
 			comp_target_info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, now_ns);
 			log_compositor_gpu(r, gpu_start_ns, gpu_end_ns, r->black ? 0 : c->base.layer_accum.layer_count);
@@ -1830,6 +1875,11 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	if (present_success) {
 		renderer_wait_for_present(r, desired_present_time_ns);
+		if (use_compute && have_gpu_times && !r->black) {
+			const int64_t shown_late_ns = os_monotonic_get_ns() - (int64_t)desired_present_time_ns;
+			govern_filter(r, t_start_ns, (int64_t)gpu_start_ns, (int64_t)gpu_end_ns,
+			              shown_late_ns > c->frame_interval_ns / 2);
+		}
 	}
 
 	comp_target_update_timings(ct);

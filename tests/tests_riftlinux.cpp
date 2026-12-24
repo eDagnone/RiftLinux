@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief RiftLinux: the IPD slider filter, the wear sensor's learned limits and the boundary's geometry, on synthetic
- *        readings (a worn or noisy slider, a sensor reading low on a face, rooms traced by hand).
+ * @brief RiftLinux: the IPD slider filter, the wear sensor's learned limits, the boundary's geometry and the
+ * supersample filter's governor, on synthetic readings (a worn or noisy slider, a sensor reading low on a face, rooms
+ *        traced by hand, graphics cards with and without time to spare).
  */
+
+#include "util/u_filter_governor.h"
 
 #include "rift_ipd_filter.h"
 #include "rift_wear_learn.h"
@@ -194,4 +197,130 @@ TEST_CASE("rl_boundary: traced rooms")
 	const auto still = rl::boundary::stationary({0.2f, -0.1f});
 	CHECK(still.ok);
 	CHECK(still.walls.size() == 4);
+}
+
+namespace {
+
+//! A graphics card: what a frame takes without the lens pass, and the lens pass at full quality.
+struct Card
+{
+	double other_ms;
+	double lens_ms;
+	int since_miss = 0;
+
+	//! Shows frames the way the pacer does: one that leaves too little time before the refresh misses it.
+	void
+	run(u_filter_governor &g, int frames, double busy_ms = 0.0)
+	{
+		const int64_t period_ns = 11111111;
+		for (int i = 0; i < frames; i++) {
+			const double lens = lens_ms * u_filter_governor_cost(g.level) / u_filter_governor_cost(0);
+			const double whole = other_ms + busy_ms + lens;
+			const double left = 9.7 - whole;
+			// Measured: hardly any at 2.5 ms, one in 40 at 1.4 ms, all once there is nothing left.
+			const int every = left >= 2.5 ? 900 : left >= 1.6 ? 200 : left >= 0.3 ? 30 : 1;
+			const bool late = ++since_miss >= every;
+			since_miss = late ? 0 : since_miss;
+			u_filter_governor_frame(&g, static_cast<int64_t>(whole * 1e6), static_cast<int64_t>(lens * 1e6),
+			                        period_ns, late);
+		}
+	}
+};
+
+} // namespace
+
+TEST_CASE("u_filter_governor: the supersample filter gives way only where it costs refreshes")
+{
+	u_filter_governor g = {};
+
+	SECTION("a card with room keeps all of it")
+	{
+		Card card{1.7, 5.3};
+		card.run(g, 20000);
+		CHECK(g.level == 0);
+	}
+	SECTION("a fast card's late frames have another reason")
+	{
+		for (int i = 0; i < 20000; i++) {
+			u_filter_governor_frame(&g, 2000000, 1000000, 11111111, i % 3 == 0);
+		}
+		CHECK(g.level == 0);
+	}
+	SECTION("a quick filter is kept however many frames are late")
+	{
+		// The rest of the frame is what is long: 1 ms of 7 is the lens pass.
+		for (int i = 0; i < 20000; i++) {
+			u_filter_governor_frame(&g, 7000000, 1000000, 11111111, i % 10 == 0);
+		}
+		CHECK(g.level == 0);
+	}
+	SECTION("off, it stays off while frames still miss")
+	{
+		g.level = 3;
+		// 0.75 ms of lens pass without the filter, 5.5 with all of it: more would seem to fit the refresh.
+		for (int i = 0; i < 90 * 600; i++) {
+			u_filter_governor_frame(&g, 5800000, 750000, 11111111, i % 20 == 0);
+			REQUIRE(g.level == 3);
+		}
+	}
+	SECTION("a stall that is over does not cost the filter for good")
+	{
+		// What a finer level takes is too close to call from here on: found out by trying.
+		const auto frame = [&](bool late) {
+			const float cost = u_filter_governor_cost(g.level) / u_filter_governor_cost(0);
+			const auto lens_ns = static_cast<int64_t>(4000000 * cost);
+			u_filter_governor_frame(&g, 4000000 + lens_ns, lens_ns, 11111111, late);
+		};
+		for (int i = 0; i < 1000 && g.level == 0; i++) {
+			frame(i % 20 == 0);
+		}
+		REQUIRE(g.level == 1);
+		for (int i = 0; i < 90 * 120; i++) {
+			frame(false);
+		}
+		CHECK(g.level == 0);
+	}
+	SECTION("a level with no chance to fit is not tried")
+	{
+		g.level = 1;
+		for (int i = 0; i < 90 * 3600; i++) {
+			u_filter_governor_frame(&g, 8500000, 4000000, 11111111, false);
+			REQUIRE(g.level == 1);
+		}
+	}
+	SECTION("a card just short of time takes one step and stays there, but for a try now and then")
+	{
+		Card card{3.0, 5.3};
+		card.run(g, 2000);
+		CHECK(g.level == 1);
+		int finest = 0;
+		for (int i = 0; i < 90 * 3600; i++) {
+			card.run(g, 1);
+			finest += g.level == 0 ? 1 : 0;
+			REQUIRE(g.level <= 1);
+		}
+		CHECK(finest < 90 * 3600 / 50);
+	}
+	SECTION("a heavy application takes it down within seconds, a light one brings it back")
+	{
+		Card card{1.7, 5.3};
+		card.run(g, 1000, 6.0);
+		CHECK(g.level == 3);
+		card.run(g, 10000);
+		CHECK(g.level == 0);
+	}
+	SECTION("a level that keeps failing is tried less and less often")
+	{
+		int changes = 0;
+		for (int i = 0; i < 200000; i++) {
+			// Frames look as if there were room, but the finest level misses all the same.
+			const int64_t frame_ns = g.level == 0 ? 8000000 : 3000000;
+			const int64_t lens_ns = g.level == 0 ? 5000000 : 1000000;
+			if (u_filter_governor_frame(&g, frame_ns, lens_ns, 11111111, g.level == 0)) {
+				changes++;
+			}
+		}
+		CHECK(changes > 2);
+		CHECK(changes < 30);
+	}
 }
