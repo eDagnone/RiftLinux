@@ -402,3 +402,132 @@ TEST_CASE("u_pacing_compositor_fake")
 	}
 	u_pc_destroy(&upc);
 }
+
+// RiftLinux: the planned time before the refresh is learned from frames that were done in time and missed all the same.
+TEST_CASE("u_pacing_compositor_fake_margin")
+{
+	const int64_t period_ns = 11111111;
+	const int64_t gpu_time_ns = 6000000;
+	// What the display needs between the end of the GPU's work and the refresh.
+	const auto [flip_ns, expect_min_ns, expect_max_ns] = GENERATE(table<int64_t, int64_t, int64_t>({
+	    {200000, 6900000, 7200000},  // Little: the shortest margin stays.
+	    {2500000, 8400000, 9300000}, // Much: learned.
+	    {5000000, 8500000, 9750000}, // More than can be had: not more than 7/8 of a refresh.
+	}));
+
+	u_pacing_compositor *upc = nullptr;
+	int64_t now_ns = 1000000000;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, now_ns, &upc));
+	int64_t vblank_ns = now_ns;
+	u_pc_update_vblank_from_display_control(upc, vblank_ns);
+
+	int missed = 0;
+	int64_t planned_ns = 0;
+	for (int i = 0; i < 3600; i++) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now_ns, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		REQUIRE(p.wake_up_time_ns >= now_ns);
+		planned_ns = p.desired_present_time_ns - p.wake_up_time_ns;
+		now_ns = p.wake_up_time_ns;
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, p.frame_id, now_ns);
+		const int64_t gpu_end_ns = now_ns + gpu_time_ns;
+		u_pc_info_gpu(upc, p.frame_id, now_ns, gpu_end_ns, gpu_end_ns);
+		while (vblank_ns < gpu_end_ns + flip_ns) {
+			vblank_ns += period_ns;
+		}
+		if (i >= 1800 && vblank_ns > p.desired_present_time_ns + period_ns / 2) {
+			missed++;
+		}
+		u_pc_update_vblank_from_display_control(upc, vblank_ns);
+		now_ns = vblank_ns + 100000;
+	}
+	CHECK(planned_ns >= expect_min_ns);
+	CHECK(planned_ns <= expect_max_ns);
+	if (flip_ns <= 2500000) {
+		CHECK(missed <= 1800 / 100);
+	}
+	u_pc_destroy(&upc);
+}
+
+// RiftLinux: every frame is meant for a refresh of its own, whatever the loop waits for (or not) between frames.
+TEST_CASE("u_pacing_compositor_fake_one_frame_a_refresh")
+{
+	const int64_t period_ns = 11111111;
+	const auto [work_ns, quick_ns] = GENERATE(table<int64_t, int64_t>({
+	    {1000000, 1000000}, // Much faster than the least time planned.
+	    {6000000, 500000},  // Now and then done long before the time learned.
+	    {6000000, 6000000},
+	    {9000000, 2000000},
+	}));
+	// Whether the loop waits for the refresh and hears of it, never does, or only did at first.
+	const int waits_until = GENERATE(0, 700, 2000);
+
+	u_pacing_compositor *upc = nullptr;
+	int64_t now_ns = 1000000000;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, now_ns, &upc));
+	int64_t vblank_ns = now_ns;
+	int64_t last_target_ns = 0;
+	int not_later = 0;
+	int skipped = 0;
+	for (int i = 0; i < 2000; i++) {
+		CompositorPredictions p;
+		u_pc_predict(upc, now_ns, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+		REQUIRE(p.wake_up_time_ns >= now_ns);
+		if (i > 200) {
+			const int64_t step_ns = p.desired_present_time_ns - last_target_ns;
+			not_later += step_ns < period_ns / 2 ? 1 : 0;
+			skipped += step_ns > period_ns * 3 / 2 ? 1 : 0;
+		}
+		last_target_ns = p.desired_present_time_ns;
+		now_ns = p.wake_up_time_ns;
+		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_BEGIN, p.frame_id, now_ns);
+		u_pc_mark_point(upc, U_TIMING_POINT_SUBMIT_END, p.frame_id, now_ns);
+		const int64_t gpu_end_ns = now_ns + (i % 20 == 0 ? quick_ns : work_ns);
+		u_pc_info_gpu(upc, p.frame_id, now_ns, gpu_end_ns, gpu_end_ns);
+		now_ns = gpu_end_ns;
+		if (i < waits_until) {
+			while (vblank_ns < gpu_end_ns) {
+				vblank_ns += period_ns;
+			}
+			u_pc_update_vblank_from_display_control(upc, vblank_ns);
+			now_ns = vblank_ns + 50000;
+		}
+	}
+	CHECK(not_later == 0);
+	CHECK(skipped == 0);
+	u_pc_destroy(&upc);
+}
+
+// RiftLinux: a clock or refresh that moved far does not leave the pacer behind a target from before.
+TEST_CASE("u_pacing_compositor_fake_far_target_forgotten")
+{
+	const int64_t period_ns = 11111111;
+	u_pacing_compositor *upc = nullptr;
+	REQUIRE(XRT_SUCCESS == u_pc_fake_create(period_ns, 1000000000, &upc));
+	CompositorPredictions p;
+	auto predict = [&](int64_t now_ns) {
+		u_pc_predict(upc, now_ns, &p.frame_id, &p.wake_up_time_ns, &p.desired_present_time_ns,
+		             &p.present_slop_ns, &p.predicted_display_time_ns, &p.predicted_display_period_ns,
+		             &p.min_display_period_ns);
+	};
+	u_pc_update_vblank_from_display_control(upc, 9000000000);
+	predict(9000000000);
+	u_pc_update_vblank_from_display_control(upc, 2000000000);
+	predict(2000000000);
+	CHECK(p.desired_present_time_ns < 2000000000 + 2 * period_ns);
+	// Asked over and over without a frame shown: never more than a few refreshes ahead.
+	for (int i = 0; i < 100; i++) {
+		predict(2000000000);
+		CHECK(p.desired_present_time_ns <= 2000000000 + 5 * period_ns);
+	}
+	u_pc_destroy(&upc);
+}

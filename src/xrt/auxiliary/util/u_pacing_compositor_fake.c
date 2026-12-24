@@ -45,12 +45,23 @@ DEBUG_GET_ONCE_FLOAT_OPTION(comp_time_fraction_percent, "U_PACING_COMP_TIME_FRAC
 DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
 /*!
  * RiftLinux: the compositor's time planned from what its frames take (wake-up to the end of their GPU work, the 95th
- * percentile of the last second, plus 1 ms; at least U_PACING_COMP_MIN_TIME_MS, at most three quarters of a refresh).
+ * percentile of the last second, plus a margin; at least U_PACING_COMP_MIN_TIME_MS, at most 7/8 of a refresh).
  * A fixed few milliseconds made every frame of a compositor busier than that come late (the head pose drawn for an
  * earlier moment than it was shown) and the slowest miss the refresh. 0: the fixed time, for comparing.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(comp_adaptive, "U_PACING_COMP_ADAPTIVE", true)
 #define ADAPTIVE_FRAMES 90
+
+/*!
+ * The margin: from the end of a frame's GPU work to the refresh, the driver still has to put the frame on screen. How
+ * long that takes depends on the driver and on how busy the processor is (amdgpu does it in a kernel worker: with 1 ms
+ * one frame in 40 missed its refresh on a busy machine, with 3.5 ms none). So it is learned: a frame that was finished
+ * in time and still missed raises it, time without such misses lowers it again.
+ */
+#define MARGIN_MIN_NS (U_TIME_1MS_IN_NS)
+#define MARGIN_MAX_NS (4 * U_TIME_1MS_IN_NS)
+#define MARGIN_RAISE_NS (U_TIME_1MS_IN_NS / 2)
+#define MARGIN_LOWER_NS (U_TIME_1MS_IN_NS / 50)
 
 // We keep track of this number of frames.
 #define FRAME_COUNT 8
@@ -102,6 +113,12 @@ struct frame
 	 * `pc_mark_point` with `U_TIMING_POINT_SUBMIT_END`.
 	 */
 	int64_t when_submit_end_ns;
+
+	//! RiftLinux: when the GPU finished this frame, 0 while not known. Set in `pc_info_gpu`.
+	int64_t gpu_end_ns;
+
+	//! RiftLinux: the refresh this frame was shown at has been looked at (learn_margin).
+	bool shown_checked;
 };
 
 /*!
@@ -139,6 +156,17 @@ struct fake_timing
 	int64_t adaptive_frame_ns[ADAPTIVE_FRAMES];
 	uint32_t adaptive_count;
 	int64_t adaptive_logged_ns;
+
+	//! RiftLinux: the learned margin, and whether a frame missed for want of it since the last adaption.
+	int64_t margin_ns;
+	bool margin_missed;
+
+	//! RiftLinux: what a frame needs at the very least, comp_time_ns without the margin: a refresh nearer than
+	//! comp_time_ns but not than this is still tried for rather than given up.
+	int64_t needed_time_ns;
+
+	//! RiftLinux: the refresh the last frame was meant for, 0 before the first: the next is meant for a later one.
+	int64_t last_target_ns;
 
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
@@ -194,7 +222,7 @@ get_new_frame(struct fake_timing *ft)
 static int64_t
 predict_next_frame_present_time(struct fake_timing *ft, int64_t now_ns)
 {
-	int64_t time_needed_ns = ft->comp_time_ns;
+	int64_t time_needed_ns = ft->needed_time_ns < ft->comp_time_ns ? ft->needed_time_ns : ft->comp_time_ns;
 	int64_t period_ns = ft->frame_period_ns;
 	int64_t predicted_present_time_ns = ft->last_present_time_ns + period_ns;
 
@@ -204,6 +232,19 @@ predict_next_frame_present_time(struct fake_timing *ft, int64_t now_ns)
 	if (deadline_ns > predicted_present_time_ns) {
 		int64_t behind_ns = deadline_ns - predicted_present_time_ns;
 		int64_t steps = (behind_ns + period_ns - 1) / period_ns;
+		predicted_present_time_ns += steps * period_ns;
+	}
+
+	/*
+	 * RiftLinux: a refresh takes one frame. A frame that was done early leaves needed_time_ns before its own
+	 * refresh once more (the margin is not in it), and where nothing waits for that refresh the next frame would be
+	 * meant for it too. Up to three refreshes ahead: a target further away is from another time (a new mode, a
+	 * clock that jumped) and is forgotten.
+	 */
+	const int64_t not_before_ns = ft->last_target_ns + period_ns / 2;
+	if (ft->last_target_ns != 0 && predicted_present_time_ns < not_before_ns &&
+	    ft->last_target_ns - now_ns < 3 * period_ns) {
+		int64_t steps = (not_before_ns - predicted_present_time_ns + period_ns - 1) / period_ns;
 		predicted_present_time_ns += steps * period_ns;
 	}
 
@@ -294,8 +335,34 @@ calc_gpu_stats(struct fake_timing *ft, struct frame *f, int64_t gpu_start_ns, in
 
 
 /*!
+ * RiftLinux: whether the frame last shown missed its refresh although the GPU had finished it in time (or nearly): the
+ * margin was too small, see MARGIN_MIN_NS. A frame the GPU finished much too late says nothing about the margin.
+ */
+static void
+learn_margin(struct fake_timing *ft, int64_t shown_ns)
+{
+	struct frame *f = get_frame_or_null(ft, ft->frame_id_generator);
+	if (f == NULL || f->shown_checked || f->gpu_end_ns == 0) {
+		return;
+	}
+	if (shown_ns < f->predicted_present_time_ns - ft->frame_period_ns / 2) {
+		return; // An earlier refresh, this frame is not shown yet.
+	}
+	f->shown_checked = true;
+
+	const bool missed = shown_ns > f->predicted_present_time_ns + ft->frame_period_ns / 2;
+	const int64_t early_ns = f->predicted_present_time_ns - f->gpu_end_ns;
+	if (!missed || early_ns < -U_TIME_1MS_IN_NS || early_ns > MARGIN_MAX_NS) {
+		return;
+	}
+	ft->margin_missed = true;
+	ft->margin_ns += MARGIN_RAISE_NS;
+	ft->margin_ns = ft->margin_ns > MARGIN_MAX_NS ? MARGIN_MAX_NS : ft->margin_ns;
+}
+
+/*!
  * RiftLinux: the compositor's planned time from its frames, once a second: raised at once to what the slowest twentieth
- * took plus 1 ms, lowered by at most 0.25 ms a second (so it does not swing with a quiet second).
+ * took plus the margin, lowered by at most 0.25 ms a second (so it does not swing with a quiet second).
  */
 static void
 adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
@@ -326,8 +393,15 @@ adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
 		v[j] = x;
 	}
 	const int64_t p95_ns = v[ADAPTIVE_FRAMES * 95 / 100];
-	int64_t target_ns = p95_ns + U_TIME_1MS_IN_NS;
-	const int64_t max_ns = ft->frame_period_ns * 3 / 4;
+	if (!ft->margin_missed) {
+		ft->margin_ns -= MARGIN_LOWER_NS;
+		ft->margin_ns = ft->margin_ns < MARGIN_MIN_NS ? MARGIN_MIN_NS : ft->margin_ns;
+	}
+	ft->margin_missed = false;
+	int64_t target_ns = p95_ns + ft->margin_ns;
+	const int64_t max_ns = ft->frame_period_ns * 7 / 8;
+	const int64_t max_needed_ns = ft->frame_period_ns * 3 / 4;
+	ft->needed_time_ns = p95_ns > max_needed_ns ? max_needed_ns : p95_ns;
 	target_ns = target_ns < ft->min_comp_time_ns ? ft->min_comp_time_ns : target_ns;
 	target_ns = target_ns > max_ns ? max_ns : target_ns;
 
@@ -343,8 +417,10 @@ adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
 	if ((change_ns > U_TIME_1MS_IN_NS / 2 || change_ns < -(U_TIME_1MS_IN_NS / 2)) &&
 	    now_ns - ft->adaptive_logged_ns > 10LL * U_TIME_1S_IN_NS) {
 		ft->adaptive_logged_ns = now_ns;
-		UPC_LOG_I("Compositor time planned: %.1f ms (frames took %.1f ms or less 95 %% of the last second)",
-		          time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(p95_ns));
+		UPC_LOG_I(
+		    "Compositor time planned: %.1f ms (frames took %.1f ms or less 95 %% of the last second, "
+		    "margin %.1f ms)",
+		    time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(p95_ns), time_ns_to_ms_f(ft->margin_ns));
 	}
 }
 
@@ -372,8 +448,12 @@ pc_predict(struct u_pacing_compositor *upc,
 	int64_t frame_id = f->frame_id;
 	int64_t desired_present_time_ns = predict_next_frame_present_time(ft, now_ns);
 	int64_t predicted_display_time_ns = calc_display_time(ft, desired_present_time_ns);
+	ft->last_target_ns = desired_present_time_ns;
 
 	int64_t wake_up_time_ns = desired_present_time_ns - ft->comp_time_ns;
+	if (wake_up_time_ns < now_ns) {
+		wake_up_time_ns = now_ns; // Into the margin (needed_time_ns).
+	}
 	int64_t present_slop_ns = U_TIME_HALF_MS_IN_NS;
 	int64_t predicted_display_period_ns = ft->frame_period_ns;
 	int64_t min_display_period_ns = ft->frame_period_ns;
@@ -455,6 +535,7 @@ pc_info_gpu(
 
 	struct frame *f = get_frame_or_null(ft, frame_id);
 	if (f != NULL) {
+		f->gpu_end_ns = gpu_end_ns;
 		calc_gpu_stats(ft, f, gpu_start_ns, gpu_end_ns);
 		adapt_comp_time(ft, f, gpu_end_ns);
 	}
@@ -493,6 +574,8 @@ static void
 pc_update_vblank_from_display_control(struct u_pacing_compositor *upc, int64_t last_vblank_ns)
 {
 	struct fake_timing *ft = fake_timing(upc);
+
+	learn_margin(ft, last_vblank_ns);
 
 	// Use the last vblank time to sync to the output.
 	ft->last_present_time_ns = last_vblank_ns;
@@ -571,6 +654,8 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 		ft->comp_time_ns = min_comp_time_ns;
 	}
 	ft->min_comp_time_ns = ft->comp_time_ns;
+	ft->needed_time_ns = ft->comp_time_ns;
+	ft->margin_ns = MARGIN_MIN_NS;
 
 	// Make the next present time be in the future.
 	ft->last_present_time_ns = now_ns + U_TIME_1MS_IN_NS * 50;
@@ -580,6 +665,7 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	u_var_add_draggable_f32(ft, &ft->present_to_display_offset_ms, "Present to display offset(ms)");
 	u_var_add_ro_i64(ft, &ft->frame_period_ns, "Frame period(ns)");
 	u_var_add_i64(ft, &ft->comp_time_ns, "Compositor time(ns)");
+	u_var_add_ro_i64(ft, &ft->margin_ns, "Margin before the refresh(ns)");
 	u_var_add_ro_i64(ft, &ft->last_present_time_ns, "Last present time(ns)");
 
 	// Return value.
