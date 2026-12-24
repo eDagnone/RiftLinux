@@ -282,39 +282,52 @@ compositor_discard_frame(struct xrt_compositor *xc, int64_t frame_id)
 }
 
 /*!
- * We have a fast path for single projection layer that goes directly
- * to the distortion shader, so no need to use the layer renderer.
+ * Whether the distortion shader can read this layer itself: a projection
+ * layer without any of the effects only the layer renderer has.
  */
 static bool
-can_do_one_projection_layer_fast_path(struct comp_compositor *c)
+is_plain_projection_layer(const struct comp_layer *layer)
 {
-	if (c->base.layer_accum.layer_count != 1) {
+	const enum xrt_layer_composition_flags special = //
+	    XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE |     //
+	    XRT_LAYER_SPLIT_QUAD_VIEW_CONTEXT |          //
+	    XRT_LAYER_SPLIT_QUAD_VIEW_INSET;             //
+	if ((layer->data.flags & special) != 0) {
 		return false;
 	}
-
-	struct comp_layer *layer = &c->base.layer_accum.layers[0];
-	if (layer->data.flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) {
-		return false;
-	}
-
-	// HDR layers are decoded, measured and mapped on the fast path too, as in the squasher (RiftLinux).
-
-	enum xrt_layer_type type = layer->data.type;
 
 	// Check if chroma key is active for projection layers
-	if (type == XRT_LAYER_PROJECTION) {
-		if (layer->data.proj.chroma_key.curve > 0.0f) {
-			return false;
-		}
-	} else if (type == XRT_LAYER_PROJECTION_DEPTH) {
-		if (layer->data.depth.chroma_key.curve > 0.0f) {
-			return false;
-		}
+	switch (layer->data.type) {
+	case XRT_LAYER_PROJECTION: return !(layer->data.proj.chroma_key.curve > 0.0f);
+	case XRT_LAYER_PROJECTION_DEPTH: return !(layer->data.depth.chroma_key.curve > 0.0f);
+	default: return false;
+	}
+}
+
+/*!
+ * We have a fast path for projection layers that goes directly to the
+ * distortion shader, so no need to use the layer renderer: for a single one,
+ * and with the compute renderer for a second one over it (RiftLinux), which is
+ * what SteamVR sends all the time, its overlays being a layer of their own.
+ */
+static bool
+can_do_projection_layers_fast_path(struct comp_compositor *c)
+{
+	const uint32_t count = c->base.layer_accum.layer_count;
+	const struct comp_layer *layers = c->base.layer_accum.layers;
+
+	// HDR layers are decoded, measured and mapped on the fast path too, as in the squasher (RiftLinux).
+	if (count == 1) {
+		return is_plain_projection_layer(&layers[0]);
 	}
 
-	// Handled by the distortion shader.
-	return type == XRT_LAYER_PROJECTION || //
-	       type == XRT_LAYER_PROJECTION_DEPTH;
+	// For two the distortion shader takes the first one's alpha to be 1, decodes only the first one's HDR, and
+	// without timewarp it would stretch both over the whole view, whatever their FOVs.
+	return count == 2 && c->settings.use_compute && !c->debug.atw_off &&                         //
+	       is_plain_projection_layer(&layers[0]) &&                                              //
+	       is_plain_projection_layer(&layers[1]) &&                                              //
+	       (layers[0].data.flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) == 0 && //
+	       layers[1].data.hdr.transfer == XRT_LAYER_TRANSFER_SDR;
 }
 
 static XRT_CHECK_RESULT xrt_result_t
@@ -326,20 +339,16 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 
 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
 
-	/*
-	 * We have a fast path for single projection layer that goes directly
-	 * to the distortion shader, so no need to use the layer renderer.
-	 */
 	// The fast path can also be switched while running (RiftLinux: the Rift tab, render_output_settings).
 	struct render_output_settings output_settings;
 	render_output_settings_get(&output_settings);
-	bool fast_path =                              //
-	    !c->peek &&                               //
-	    !c->mirroring_to_debug_gui &&             //
-	    !c->debug.disable_fast_path &&            //
-	    output_settings.fast_path &&              //
-	    can_do_one_projection_layer_fast_path(c); //
-	c->base.frame_params.one_projection_layer_fast_path = fast_path;
+	bool fast_path =                           //
+	    !c->peek &&                            //
+	    !c->mirroring_to_debug_gui &&          //
+	    !c->debug.disable_fast_path &&         //
+	    output_settings.fast_path &&           //
+	    can_do_projection_layers_fast_path(c); //
+	c->base.frame_params.projection_layers_fast_path = fast_path;
 
 
 	u_graphics_sync_unref(&sync_handle);

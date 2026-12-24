@@ -527,6 +527,9 @@ struct render_resources
 		uint32_t mura_response_binding;
 		uint32_t mura_wall_binding;
 
+		//! A second projection layer's images on the fast path (RiftLinux).
+		uint32_t src_upper_binding;
+
 		struct
 		{
 			//! Descriptor set layout for compute.
@@ -1371,6 +1374,23 @@ struct render_compute
 	 */
 	float source_hdr[4];
 	float source_hdr_range[4];
+
+	/*!
+	 * A second projection layer, SDR, that the distortion pass blends over the fast path's (RiftLinux): SteamVR
+	 * sends two of the size of the view every frame, and squashing them first took longer than the distortion
+	 * itself.
+	 */
+	struct
+	{
+		bool used;
+		bool unpremultiplied_alpha;
+		bool inverted_alpha;
+		VkImageView views[XRT_MAX_VIEWS];
+		struct xrt_normalized_rect norm_rects[XRT_MAX_VIEWS];
+		struct xrt_pose poses[XRT_MAX_VIEWS];
+		struct xrt_fov fovs[XRT_MAX_VIEWS];
+	} upper;
+
 	/*!
 	 * Display time of the refresh being rendered and the display's frame interval, for motion smoothing
 	 * (RiftLinux); set by the renderer before the dispatch.
@@ -1723,6 +1743,17 @@ struct render_compute_distortion_ubo_data
 	 * the source over its footprint), y the most samples per axis.
 	 */
 	float lens[4];
+
+	/*!
+	 * A second projection layer over the fast path's (RiftLinux, render_compute::upper): its part of its images and
+	 * its timewarp, as the fast path's above.
+	 */
+	struct xrt_normalized_rect upper_post_transforms[XRT_MAX_VIEWS];
+	struct xrt_matrix_4x4 upper_transform_timewarp_scanout_begin[XRT_MAX_VIEWS];
+	struct xrt_matrix_4x4 upper_transform_timewarp_scanout_end[XRT_MAX_VIEWS];
+
+	//! x 1 there is one, y 1 unpremultiplied alpha, z 1 inverted alpha.
+	int32_t upper[4];
 };
 
 /*!

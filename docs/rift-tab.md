@@ -90,7 +90,8 @@ Without a boundary SteamVR has a standing room of 2 x 2 m with no walls shown. S
   Takes effect when SteamVR starts again; the tab says so.
 - **Render scale:** how many pixels games render; 100 % is the CV1's own sharpness, more is sharper and slower
   (50-200 %). Takes effect when SteamVR starts again.
-- **Fast path:** games' images go straight to the lens correction, which is sharper. Off only to compare.
+- **Fast path:** games' images go straight to the lens correction, which is sharper and leaves the game more of the
+  graphics card. Off only to compare.
 
 **Performance** (off until you switch it on; the numbers are read once a second, only while it is on)
 - **Game:** frames a second the game makes now. **Average, last 10 s.**

@@ -1705,7 +1705,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	r->black = u_notice_display_black_requested();
 	// A screenshot takes the views the layers are drawn into, which the fast path leaves out.
 	const bool screenshot = u_screenshot_wanted();
-	bool fast_path = !r->black && !screenshot && c->base.frame_params.one_projection_layer_fast_path;
+	bool fast_path = !r->black && !screenshot && c->base.frame_params.projection_layers_fast_path;
 	bool do_timewarp = !c->debug.atw_off;
 
 	// Consistency check.

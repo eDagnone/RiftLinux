@@ -640,6 +640,7 @@ crc_distortion_after_squash(struct render_compute *render, const struct comp_ren
 	render->source_processed = true;
 	memset(render->source_hdr, 0, sizeof(render->source_hdr));
 	memset(render->source_hdr_range, 0, sizeof(render->source_hdr_range));
+	render->upper.used = false;
 
 	if (d->target.view_count > XRT_MAX_VIEWS) {
 		U_LOG_E("Only supports max %d views!", XRT_MAX_VIEWS);
@@ -707,11 +708,34 @@ crc_distortion_after_squash(struct render_compute *render, const struct comp_ren
 	}
 }
 
+/// The fast path's second projection layer (RiftLinux), blended over the first by the distortion pass.
+static void
+crc_set_upper_layer(struct render_compute *render,
+                    const struct comp_render_dispatch_data *d,
+                    const struct comp_layer *layer)
+{
+	const struct xrt_layer_data *data = &layer->data;
+
+	render->upper.used = true;
+	render->upper.unpremultiplied_alpha = is_layer_unpremultiplied(data);
+	render->upper.inverted_alpha = is_layer_alpha_inverted(data);
+	for (uint32_t i = 0; i < d->target.view_count; i++) {
+		const struct xrt_layer_projection_view_data *vd =
+		    data->type == XRT_LAYER_PROJECTION ? &data->proj.v[i] : &data->depth.v[i];
+		const struct comp_swapchain_image *image = get_layer_image(layer, i, vd->sub.image_index);
+		set_post_transform_rect(data, &vd->sub.norm_rect, false, &render->upper.norm_rects[i]);
+		render->upper.views[i] = get_image_view(image, data->flags, vd->sub.array_index);
+		render->upper.poses[i] = vd->pose;
+		render->upper.fovs[i] = vd->fov;
+	}
+}
+
 /// Fast path
 static void
 crc_distortion_fast_path(struct render_compute *render,
                          const struct comp_render_dispatch_data *d,
                          const struct comp_layer *layer,
+                         const struct comp_layer *upper, // NULL: only one layer
                          const struct xrt_layer_projection_view_data *vds[XRT_MAX_VIEWS])
 {
 	// The application's layer straight in: Auto-HDR in the distortion pass (RiftLinux).
@@ -720,6 +744,11 @@ crc_distortion_fast_path(struct render_compute *render,
 		U_LOG_E("Only supports max %d views!", XRT_MAX_VIEWS);
 		assert(d->target.view_count <= XRT_MAX_VIEWS);
 		return;
+	}
+
+	render->upper.used = false;
+	if (upper != NULL) {
+		crc_set_upper_layer(render, d, upper);
 	}
 
 	// Fetch from this data.
@@ -1171,6 +1200,7 @@ comp_render_cs_dispatch(struct render_compute *render,
 
 	// Only used if fast_path is true.
 	const struct comp_layer *layer = &layers[0];
+	const struct comp_layer *upper = layer_count > 1 ? &layers[1] : NULL;
 
 	// RiftLinux: the output capture's step for this frame (it may leave Auto-HDR out of it).
 	render_compute_frame_begin(render);
@@ -1179,7 +1209,7 @@ comp_render_cs_dispatch(struct render_compute *render,
 	crc_motion(render, layers, layer_count, d);
 
 	// Consistency check.
-	assert(!fast_path || layer_count >= 1);
+	assert(!fast_path || (layer_count >= 1 && layer_count <= 2));
 
 	// We want to read from the images afterwards.
 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1195,6 +1225,7 @@ comp_render_cs_dispatch(struct render_compute *render,
 		    render,               //
 		    d,                    //
 		    layer,                //
+		    upper,                //
 		    vds);                 //
 
 	} else if (fast_path && layer->data.type == XRT_LAYER_PROJECTION_DEPTH) {
@@ -1208,6 +1239,7 @@ comp_render_cs_dispatch(struct render_compute *render,
 		    render,               //
 		    d,                    //
 		    layer,                //
+		    upper,                //
 		    vds);                 //
 
 	} else if (layer_count > 0) {

@@ -38,6 +38,7 @@ if(XRT_HAVE_VULKAN)
 		tests
 		tests_comp_client_vulkan
 		tests_color_handoff
+		tests_layer_fast_path
 		tests_uv_to_tangent
 		tests_render_pipeline_cache
 		)
@@ -95,6 +96,7 @@ if(XRT_HAVE_VULKAN)
 		tests_comp_client_vulkan PRIVATE comp_client comp_mock comp_util aux_vk
 		)
 	target_link_libraries(tests_color_handoff PRIVATE comp_util aux_vk)
+	target_link_libraries(tests_layer_fast_path PRIVATE comp_util aux_render aux_vk aux_math)
 	target_link_libraries(tests_uv_to_tangent PRIVATE aux_render)
 	target_link_libraries(
 		tests_render_pipeline_cache

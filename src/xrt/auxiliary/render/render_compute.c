@@ -659,6 +659,28 @@ fill_output_processing(struct render_compute_distortion_ubo_data *data,
 	}
 }
 
+//! The second projection layer over the fast path's into the UBO (render_compute::upper).
+static void
+fill_upper_layer(const struct render_compute *render,
+                 struct render_compute_distortion_ubo_data *data,
+                 const struct xrt_pose new_poses_scanout_begin[XRT_MAX_VIEWS],
+                 const struct xrt_pose new_poses_scanout_end[XRT_MAX_VIEWS])
+{
+	for (uint32_t i = 0; i < render->r->view_count; i++) {
+		struct xrt_matrix_4x4 begin, end;
+		render_calc_time_warp_matrix(&render->upper.poses[i], &render->upper.fovs[i],
+		                             &new_poses_scanout_begin[i], &begin);
+		render_calc_time_warp_matrix(&render->upper.poses[i], &render->upper.fovs[i], &new_poses_scanout_end[i],
+		                             &end);
+		data->upper_transform_timewarp_scanout_begin[i] = begin;
+		data->upper_transform_timewarp_scanout_end[i] = end;
+		data->upper_post_transforms[i] = render->upper.norm_rects[i];
+	}
+	data->upper[0] = 1;
+	data->upper[1] = render->upper.unpremultiplied_alpha ? 1 : 0;
+	data->upper[2] = render->upper.inverted_alpha ? 1 : 0;
+}
+
 static void
 dispatch_project_pipeline(struct render_compute *render,
                           VkSampler src_samplers[XRT_MAX_VIEWS],
@@ -784,6 +806,25 @@ dispatch_project_pipeline(struct render_compute *render,
 	    .pBufferInfo = &hdr_stats_info,
 	};
 	vk->vkUpdateDescriptorSets(vk->device, 1, &hdr_stats_write, 0, NULL);
+
+	// The second layer's images on the fast path, else nothing that is read.
+	VkDescriptorImageInfo upper_infos[XRT_MAX_VIEWS];
+	for (uint32_t i = 0; i < r->view_count; i++) {
+		upper_infos[i] = (VkDescriptorImageInfo){
+		    .sampler = render->upper.used ? r->samplers.clamp_to_border_black : r->samplers.mock,
+		    .imageView = render->upper.used ? render->upper.views[i] : r->mock.color.image_view,
+		    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+	}
+	VkWriteDescriptorSet upper_write = {
+	    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	    .dstSet = render->shared_descriptor_set,
+	    .dstBinding = r->compute.src_upper_binding,
+	    .descriptorCount = r->view_count,
+	    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	    .pImageInfo = upper_infos,
+	};
+	vk->vkUpdateDescriptorSets(vk->device, 1, &upper_write, 0, NULL);
 
 	// Panel calibration's images (neutral until the headset's calibration is loaded).
 	VkDescriptorImageInfo mura_infos[2] = {
@@ -1303,6 +1344,10 @@ render_compute_projection_timewarp(struct render_compute *render,
 		data->transform_timewarp_scanout_end[i] = time_warp_matrix_scanout_end[i];
 		data->post_transforms[i] = src_norm_rects[i];
 	}
+	data->upper[0] = 0;
+	if (render->upper.used) {
+		fill_upper_layer(render, data, new_poses_scanout_begin, new_poses_scanout_end);
+	}
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_norm_rects, target_image,
 	                          target_image_view, target_final_layout, views,
@@ -1357,6 +1402,7 @@ render_compute_projection_scanout_compensation(struct render_compute *render,
 		data->transform_timewarp_scanout_end[i] = time_warp_matrix_scanout_end[i];
 		data->post_transforms[i] = src_rects[i];
 	}
+	data->upper[0] = 0;
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
 	                          target_final_layout, views, r->compute.distortion.timewarp_pipeline);
@@ -1374,6 +1420,10 @@ render_compute_projection_no_timewarp(struct render_compute *render,
 {
 	assert(render->r != NULL);
 	struct render_resources *r = render->r;
+
+	struct render_compute_distortion_ubo_data *data =
+	    (struct render_compute_distortion_ubo_data *)r->compute.distortion.ubo.mapped;
+	data->upper[0] = 0;
 
 	dispatch_project_pipeline(render, src_samplers, src_image_views, src_rects, target_image, target_image_view,
 	                          target_final_layout, views, r->compute.distortion.pipeline);

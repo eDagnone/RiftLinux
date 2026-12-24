@@ -82,8 +82,10 @@ It needs RiftLinux's compositor: direct mode in SteamVR, and always in RiftLinux
 - That filter is most of the compositor's work. On a graphics card with no time left for it next to the game, it takes
   fewer samples, and in the end none, instead of missing refreshes; it goes back up when there is time again. The log
   says so each time (`Supersample filter: 5 samples across`).
-- The **fast path** (on) reads the game's image straight in the lens correction: one resampling instead of two, a
-  sharper picture. It switches off by itself when overlays such as the dashboard are shown.
+- The **fast path** (on) reads the game's image, and the one SteamVR draws its overlays into, straight in the lens
+  correction: one resampling instead of two, a sharper picture, and less work for the graphics card, which leaves
+  more of it to the game. It switches off by itself for what the lens correction cannot do, such as more layers than
+  those two or an HDR overlay.
 - The panel's near-black levels are lifted so the first shades above black stay visible, black stays black; the
   picture is dithered to the panel's 8-bit link, so dark gradients do not band.
 

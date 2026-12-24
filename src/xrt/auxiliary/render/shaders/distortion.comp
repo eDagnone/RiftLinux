@@ -40,6 +40,8 @@ shared uint rl_hdr_bins[32];
 // texelFetch only (no filtering across eyes, colours or texels).
 layout(set = 0, binding = 6) uniform sampler2DArray mura_response;
 layout(set = 0, binding = 7) uniform sampler2DArray mura_wall;
+// The images of a second projection layer, over the fast path's (RiftLinux); unused unless ubo.upper.x is set.
+layout(set = 0, binding = 8) uniform sampler2D source_upper[k_view_count];
 layout(set = 0, binding = 3, std140) uniform restrict Config
 {
 	ivec4 views[2];
@@ -70,6 +72,12 @@ layout(set = 0, binding = 3, std140) uniform restrict Config
 	vec4 mura_shades;
 	// Supersample filter (RiftLinux): x 1 on, y the most samples per axis.
 	vec4 lens;
+	// A second projection layer over the fast path's (RiftLinux): its part of its images and its timewarp, as above.
+	vec4 upper_post_transform[2];
+	mat4 upper_transform_timewarp_scanout_begin[2];
+	mat4 upper_transform_timewarp_scanout_end[2];
+	// x 1 there is one, y 1 its colour is not multiplied by its alpha, z 1 its alpha is inverted.
+	ivec4 upper;
 }ubo;
 
 
@@ -116,7 +124,8 @@ vec2 transform_uv_subimage(vec2 uv, uint iz)
 	return values.xy;
 }
 
-vec2 transform_uv_timewarp(vec2 uv, uint iz)
+// Into a layer's view, with that layer's timewarp matrices for the beginning and the end of the scanout.
+vec2 timewarp_uv(vec2 uv, uint iz, mat4 scanout_begin, mat4 scanout_end)
 {
 	vec4 values = vec4(uv, -1, 1);
 
@@ -125,8 +134,7 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz)
 	values.y = -values.y; // Flip to OpenXR coordinate system.
 
 	// Timewarp including scanline timewarp for rolling refresh panels.
-	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - uv.y) +
-	         ubo.transform_timewarp_scanout_end[iz] * values * uv.y;
+	values = scanout_begin * values * (1 - uv.y) + scanout_end * values * uv.y;
 	values.xy = values.xy * (1.0 / max(values.w, 0.00001));
 
 	// From [-1, 1] to [0, 1]
@@ -134,6 +142,17 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz)
 
 	// Done.
 	return values.xy;
+}
+
+vec2 transform_uv_timewarp(vec2 uv, uint iz)
+{
+	return timewarp_uv(uv, iz, ubo.transform_timewarp_scanout_begin[iz], ubo.transform_timewarp_scanout_end[iz]);
+}
+
+vec2 transform_uv_timewarp_upper(vec2 uv, uint iz)
+{
+	return timewarp_uv(uv, iz, ubo.upper_transform_timewarp_scanout_begin[iz],
+	                   ubo.upper_transform_timewarp_scanout_end[iz]);
 }
 
 vec2 transform_uv(vec2 uv, uint iz)
@@ -353,19 +372,71 @@ vec4 lanczos_weights(int n)
 	return n <= 4 ? RL_W4 : n == 5 ? RL_W5 : n == 6 ? RL_W6 : n == 7 ? RL_W7 : RL_W8;
 }
 
-// One source texel of the filter, at image coordinates t kept inside lo..hi. hdr is a constant at every call.
-vec3 filter_tap(uint iz, vec2 t, vec2 lo, vec2 hi, const bool hdr)
+// What the filter reads: the fast path's or the squasher's image, the same decoded as HDR, or the layer over it.
+const int RL_SOURCE = 0;
+const int RL_SOURCE_HDR = 1;
+const int RL_UPPER = 2;
+
+// A panel pixel in one layer's image, for the filter; all in image coordinates.
+struct Footprint
 {
-	vec3 s = texture(source[iz], clamp(t, lo, hi)).rgb;
-	return hdr ? decode_hdr(s, ubo.hdr_source) : s;
+	// How far the pixel's right and lower neighbours are away, at least a texel: an enlarged image is resampled in its
+	// own texels.
+	vec2 dx;
+	vec2 dy;
+	// The larger of the two in texels.
+	float texels;
+	// Taps along dx and dy: Lanczos-2 spans four footprints (radius two), about one tap a texel across it.
+	int nx;
+	int ny;
+	// The area the application drew (past it SteamVR's images hold old frames), half a texel inside its edges.
+	vec2 lo;
+	vec2 hi;
+};
+
+// dx, dy in the layer's view, size its image's in texels, part the view's part of the image (offset, scale).
+Footprint filter_footprint(vec2 dx, vec2 dy, ivec2 size, vec4 part)
+{
+	Footprint f;
+	vec2 texels = vec2(size) * abs(part.zw);
+	float lx = length(dx * texels);
+	float ly = length(dy * texels);
+	f.dx = dx * part.zw * max(1.0, 1.0 / max(lx, 1e-6));
+	f.dy = dy * part.zw * max(1.0, 1.0 / max(ly, 1e-6));
+	f.texels = max(max(lx, ly), 1.0);
+	int most = max(int(ubo.lens.y), 4);
+	f.nx = clamp(int(ceil(4.0 * max(lx, 1.0))), 4, most);
+	f.ny = clamp(int(ceil(4.0 * max(ly, 1.0))), 4, most);
+	vec2 inset = 0.5 / max(texels, vec2(1.0));
+	vec2 corner0 = inset * part.zw + part.xy;
+	vec2 corner1 = (vec2(1.0) - inset) * part.zw + part.xy;
+	f.lo = min(corner0, corner1);
+	f.hi = max(corner0, corner1);
+	return f;
+}
+
+// One source texel of the filter, at image coordinates t kept inside lo..hi. what is a constant at every call.
+vec4 filter_tap(uint iz, vec2 t, vec2 lo, vec2 hi, const int what)
+{
+	if (what == RL_UPPER) {
+		return texture(source_upper[iz], clamp(t, lo, hi));
+	}
+	vec4 s = texture(source[iz], clamp(t, lo, hi));
+	return what == RL_SOURCE_HDR ? vec4(decode_hdr(s.rgb, ubo.hdr_source), 1.0) : s;
 }
 
 /*
- * The filter around image coordinates uv: nx taps along the footprint dx, ny along dy (4 to 8 each), kept inside the
- * area lo..hi. The taps of a row are taken in pairs either side of its middle, which share their weight.
+ * The filter around image coordinates uv: the footprint's taps (4 to 8 along each side), but at most most, kept inside
+ * its area. The taps of a row are taken in pairs either side of its middle, which share their weight.
  */
-vec3 filter_source(uint iz, vec2 uv, vec2 dx, vec2 dy, int nx, int ny, vec2 lo, vec2 hi, const bool hdr)
+vec4 filter_source(uint iz, vec2 uv, Footprint f, int most, const int what)
 {
+	int nx = min(f.nx, most);
+	int ny = min(f.ny, most);
+	vec2 dx = f.dx;
+	vec2 dy = f.dy;
+	vec2 lo = f.lo;
+	vec2 hi = f.hi;
 	vec4 wx = lanczos_weights(nx);
 	vec4 wy = lanczos_weights(ny);
 	// From the middle to tap m of a pair: 2 - (m + 0.5) * 4 / n footprints.
@@ -377,25 +448,70 @@ vec3 filter_source(uint iz, vec2 uv, vec2 dx, vec2 dy, int nx, int ny, vec2 lo, 
 	vec2 x3 = x2 - step_x;
 	vec2 row = uv - 2.0 * dy + 0.5 * step_y;
 
-	vec3 c = vec3(0.0);
+	vec4 c = vec4(0.0);
 	for (int j = 0; j < ny; j++) {
-		vec3 r = wx.x * (filter_tap(iz, row - x0, lo, hi, hdr) + filter_tap(iz, row + x0, lo, hi, hdr)) +
-		         wx.y * (filter_tap(iz, row - x1, lo, hi, hdr) + filter_tap(iz, row + x1, lo, hi, hdr));
+		vec4 r = wx.x * (filter_tap(iz, row - x0, lo, hi, what) + filter_tap(iz, row + x0, lo, hi, what)) +
+		         wx.y * (filter_tap(iz, row - x1, lo, hi, what) + filter_tap(iz, row + x1, lo, hi, what));
 		if (nx > 5) {
-			r += wx.z * (filter_tap(iz, row - x2, lo, hi, hdr) + filter_tap(iz, row + x2, lo, hi, hdr));
+			r += wx.z * (filter_tap(iz, row - x2, lo, hi, what) + filter_tap(iz, row + x2, lo, hi, what));
 			if (nx > 7) {
-				r += wx.w * (filter_tap(iz, row - x3, lo, hi, hdr) + filter_tap(iz, row + x3, lo, hi, hdr));
+				r += wx.w * (filter_tap(iz, row - x3, lo, hi, what) + filter_tap(iz, row + x3, lo, hi, what));
 			}
 		}
 		if (nx == 5 || nx == 7) {
-			r += (nx == 5 ? wx.z : wx.w) * filter_tap(iz, row, lo, hi, hdr);
+			r += (nx == 5 ? wx.z : wx.w) * filter_tap(iz, row, lo, hi, what);
 		}
 		int m = min(j, ny - 1 - j);
 		c += (m == 0 ? wy.x : m == 1 ? wy.y : m == 2 ? wy.z : wy.w) * r;
 		row += step_y;
 	}
 	// Lanczos rings a little at hard edges: no light below zero.
-	return max(c, vec3(0.0));
+	return max(c, vec4(0.0));
+}
+
+/*
+ * The layer over the fast path's at image coordinates uv, filtered. Overlays are empty nearly everywhere, which a few
+ * reads around the pixel tell: a grid along the image's rows and columns, however the pixel lies in the image, its
+ * reads less than two texels apart, so that nothing fits between them, not even a single texel. What the filter sees
+ * beyond the grid is next to nothing: 2 x 2 reads are enough up to 1.45 texels a footprint, 3 x 3 up to 2.
+ */
+vec4 filter_upper(uint iz, vec2 uv, Footprint f, int most)
+{
+	if (f.texels <= 2.0 && ubo.upper.z == 0) {
+		bool wide = f.texels > 1.45;
+		vec2 a = (wide ? 1.86 : 0.93) / vec2(textureSize(source_upper[iz], 0));
+		vec2 b = vec2(a.x, -a.y);
+		vec4 sum = filter_tap(iz, uv - a, f.lo, f.hi, RL_UPPER) + filter_tap(iz, uv + a, f.lo, f.hi, RL_UPPER) +
+		           filter_tap(iz, uv - b, f.lo, f.hi, RL_UPPER) + filter_tap(iz, uv + b, f.lo, f.hi, RL_UPPER);
+		if (wide) {
+			vec2 x = vec2(a.x, 0.0);
+			vec2 y = vec2(0.0, a.y);
+			sum += filter_tap(iz, uv, f.lo, f.hi, RL_UPPER) +
+			       filter_tap(iz, uv - x, f.lo, f.hi, RL_UPPER) + filter_tap(iz, uv + x, f.lo, f.hi, RL_UPPER) +
+			       filter_tap(iz, uv - y, f.lo, f.hi, RL_UPPER) + filter_tap(iz, uv + y, f.lo, f.hi, RL_UPPER);
+		}
+		if (all(equal(sum, vec4(0.0)))) {
+			return vec4(0.0);
+		}
+	}
+	return filter_source(iz, uv, f, most, RL_UPPER);
+}
+
+/*
+ * A colour of the layer over the fast path's, blended over what is below as the layer squasher does (layer.comp,
+ * process_layer_colour and do_layers): Auto-HDR on the colour without its alpha.
+ */
+vec3 blend_upper(vec3 below, vec4 rgba)
+{
+	bool premultiplied = ubo.upper.y == 0;
+	rgba.a = clamp(ubo.upper.z != 0 ? 1.0 - rgba.a : rgba.a, 0.0, 1.0);
+	if (any(notEqual(ubo.post2.xyz, vec3(0.0))) && rgba.a > (premultiplied ? 1.0 / 1024.0 : 0.0)) {
+		vec3 c = premultiplied ? rgba.rgb / rgba.a : rgba.rgb;
+		c = auto_hdr(c, ubo.post2, 0.0);
+		rgba.rgb = premultiplied ? c * rgba.a : c;
+	}
+	rgba.rgb = max(rgba.rgb, vec3(0.0));
+	return premultiplied ? below * (1.0 - rgba.a) + rgba.rgb : mix(below, rgba.rgb, rgba.a);
 }
 
 // One panel pixel (main below adds the workgroup's HDR bins around it).
@@ -444,46 +560,29 @@ void rl_distortion_pixel()
 	 * sample with 94-98 % of the fine contrast; a box average or mipmaps shimmer more, Gaussians and Mitchell are
 	 * softer. Up to lens.y x lens.y taps a channel (about one a texel across the filter). Off: one sample.
 	 */
-	vec2 foot_x = vec2(0.0);
-	vec2 foot_y = vec2(0.0);
-	int nx = 1;
-	int ny = 1;
-	vec2 inset = vec2(0.0);
+	Footprint foot;
+	Footprint upper_foot;
 	if (ubo.lens.x > 0.5) {
 		vec2 step = vec2(1.0 / float(extent.x), 1.0 / float(extent.y));
 		vec2 g_x = texture(distortion[k_view_count * 1 + iz], dist_uv + vec2(step.x, 0.0)).xy;
 		vec2 g_y = texture(distortion[k_view_count * 1 + iz], dist_uv + vec2(0.0, step.y)).xy;
 		vec2 v0 = k_do_timewarp ? transform_uv_timewarp(g_uv, iz) : g_uv;
-		foot_x = (k_do_timewarp ? transform_uv_timewarp(g_x, iz) : g_x) - v0;
-		foot_y = (k_do_timewarp ? transform_uv_timewarp(g_y, iz) : g_y) - v0;
-		vec2 texels = vec2(textureSize(source[iz], 0)) * abs(ubo.post_transform[iz].zw);
-		// At least one source texel per panel pixel: an enlarged source is resampled in its own texels.
-		float lx = length(foot_x * texels);
-		float ly = length(foot_y * texels);
-		foot_x *= max(1.0, 1.0 / max(lx, 1e-6));
-		foot_y *= max(1.0, 1.0 / max(ly, 1e-6));
-		int most = max(int(ubo.lens.y), 4);
-		// Lanczos-2 spans four footprints (radius two): about one tap a texel across it.
-		nx = clamp(int(ceil(4.0 * max(lx, 1.0))), 4, most);
-		ny = clamp(int(ceil(4.0 * max(ly, 1.0))), 4, most);
-		inset = 0.5 / max(texels, vec2(1.0));
+		vec2 v_x = k_do_timewarp ? transform_uv_timewarp(g_x, iz) : g_x;
+		vec2 v_y = k_do_timewarp ? transform_uv_timewarp(g_y, iz) : g_y;
+		foot = filter_footprint(v_x - v0, v_y - v0, textureSize(source[iz], 0), ubo.post_transform[iz]);
+		if (ubo.upper.x != 0) {
+			v0 = transform_uv_timewarp_upper(g_uv, iz);
+			v_x = transform_uv_timewarp_upper(g_x, iz);
+			v_y = transform_uv_timewarp_upper(g_y, iz);
+			upper_foot = filter_footprint(v_x - v0, v_y - v0, textureSize(source_upper[iz], 0),
+			                              ubo.upper_post_transform[iz]);
+		}
 	}
 
-	/*
-	 * Green (72 % of the light, where shimmer is seen) gets the full tap count; red and blue at most 4 x 4 (measured:
-	 * still far less shimmer than one sample), which halves the reads. In the image's own coordinates from here, kept
-	 * inside the area the application drew.
-	 */
-	int nx4 = min(nx, 4);
-	int ny4 = min(ny, 4);
-	vec2 image_dx = foot_x * ubo.post_transform[iz].zw;
-	vec2 image_dy = foot_y * ubo.post_transform[iz].zw;
-	vec2 corner0 = transform_uv_subimage(inset, iz);
-	vec2 corner1 = transform_uv_subimage(vec2(1.0) - inset, iz);
-	vec2 lo = min(corner0, corner1);
-	vec2 hi = max(corner0, corner1);
-
 	for (int k = 0; k < 3; k++) {
+		// Green (72 % of the light, where shimmer is seen) gets the full tap count; red and blue at most 4 x 4
+		// (measured: still far less shimmer than one sample), which halves the reads.
+		int most = k == 1 ? 8 : 4;
 		vec2 view_uv = k_do_timewarp ? transform_uv_timewarp(uvs[k], iz) : uvs[k];
 		bool inside = all(greaterThanEqual(view_uv, vec2(0.0))) && all(lessThan(view_uv, vec2(1.0)));
 		vec3 c = vec3(0.0);
@@ -493,15 +592,12 @@ void rl_distortion_pixel()
 				c = decode_hdr(c, ubo.hdr_source);
 			}
 		} else if (inside) {
-			// Kept inside the area the application drew (past it SteamVR's images hold old frames). In full colour:
-			// Auto-HDR's colour stage below works on the sample's colour.
+			// In full colour: Auto-HDR's colour stage below works on the sample's colour.
 			vec2 uv = transform_uv_subimage(view_uv, iz);
-			int mx = k == 1 ? nx : nx4;
-			int my = k == 1 ? ny : ny4;
 			if (hdr) {
-				c = filter_source(iz, uv, image_dx, image_dy, mx, my, lo, hi, true);
+				c = filter_source(iz, uv, foot, most, RL_SOURCE_HDR).rgb;
 			} else {
-				c = filter_source(iz, uv, image_dx, image_dy, mx, my, lo, hi, false);
+				c = filter_source(iz, uv, foot, most, RL_SOURCE).rgb;
 			}
 		}
 		if (hdr) {
@@ -513,6 +609,16 @@ void rl_distortion_pixel()
 			}
 		}
 		taps[k] = auto_hdr_layer(c, ubo.post2, ubo.hdr_source, ubo.hdr_range);
+		if (ubo.upper.x != 0) {
+			// The second layer straight over it (RiftLinux), as the squasher would have put it there.
+			vec2 upper_uv = transform_uv_timewarp_upper(uvs[k], iz);
+			if (all(greaterThanEqual(upper_uv, vec2(0.0))) && all(lessThan(upper_uv, vec2(1.0)))) {
+				vec2 uv = upper_uv * ubo.upper_post_transform[iz].zw + ubo.upper_post_transform[iz].xy;
+				vec4 over = ubo.lens.x > 0.5 ? filter_upper(iz, uv, upper_foot, most)
+				                             : texture(source_upper[iz], uv);
+				taps[k] = blend_upper(taps[k], over);
+			}
+		}
 	}
 	vec4 colour = vec4(taps[0].r, taps[1].g, taps[2].b, 1);
 

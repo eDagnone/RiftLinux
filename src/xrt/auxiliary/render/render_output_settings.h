@@ -60,7 +60,8 @@ struct render_output_settings
 	//! off: those layers shown without it.
 	bool backdrop_blur;
 
-	//! A single projection layer read by the lens pass directly (comp_compositor.c); off: the layer renderer first.
+	//! One projection layer, or two over each other, read by the lens pass directly (comp_compositor.c); off: the
+	//! layer renderer first.
 	bool fast_path;
 
 	//! Supersample filter: each panel pixel averages the source image over its footprint, so an image larger than the
